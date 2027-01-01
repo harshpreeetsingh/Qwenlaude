@@ -1,23 +1,227 @@
-#!/bin/zsh
-set -eu
-model=${LOCAL_MODEL:-qwen3.5:9b}
-export ANTHROPIC_BASE_URL=http://127.0.0.1:11434
+#!/usr/bin/env bash
+# Launch Claude Code against a local Ollama model.
+set -euo pipefail
+
+DEFAULT_MODEL=qwen3.5:9b
+DEFAULT_TIMEOUT=300
+model=${LOCAL_MODEL:-$DEFAULT_MODEL}
+doctor_timeout=${DOCTOR_TIMEOUT:-$DEFAULT_TIMEOUT}
+
+usage() {
+  cat <<'EOF'
+Usage: local-agent [--help] [--dry-run] [doctor] [claude-args...]
+
+Start Claude Code against a local Ollama model. Extra arguments are passed
+through to Claude Code.
+
+Commands:
+  doctor          Check Ollama, the model tag, and a tools-off Claude Code reply
+  --help, -h      Show this help
+  --dry-run       Print resolved settings and the command, then exit
+
+Environment:
+  LOCAL_MODEL       Ollama tag (default: qwen3.5:9b)
+  OLLAMA_HOST       Ollama host or URL (default: 127.0.0.1:11434)
+  DOCTOR_TIMEOUT    Seconds to wait for the doctor reply (default: 300)
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing $1. See README."
+}
+
+# OLLAMA_HOST may be host:port or a full URL. Binding to 0.0.0.0 is rewritten
+# to loopback so the client still connects on Linux and macOS.
+ollama_base_url() {
+  local host=${OLLAMA_HOST:-127.0.0.1:11434}
+  host=${host%/}
+  case "$host" in
+    http://*|https://*) ;;
+    *) host="http://$host" ;;
+  esac
+  host=${host/\/\/0.0.0.0/\/\/127.0.0.1}
+  host=${host/\/\/\[::\]/\/\/127.0.0.1}
+  printf '%s\n' "$host"
+}
+
+require_uint() {
+  case "$2" in
+    ''|*[!0-9]*) die "$1 must be a positive integer." ;;
+  esac
+  [[ "$2" -gt 0 ]] || die "$1 must be a positive integer."
+}
+
+trim() {
+  local s="$1"
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
+check_model_installed() {
+  local tags="$1"
+  printf '%s\n' "$tags" | python3 -c '
+import json, sys
+
+want = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except json.JSONDecodeError:
+    sys.exit("Ollama returned a response that is not JSON.")
+
+models = data.get("models") if isinstance(data, dict) else None
+if not isinstance(models, list):
+    sys.exit("Ollama tags response is missing a models list.")
+
+names = []
+for item in models:
+    if not isinstance(item, dict):
+        continue
+    for key in ("name", "model"):
+        value = item.get(key)
+        if isinstance(value, str) and value not in names:
+            names.append(value)
+
+candidates = [want]
+if ":" not in want:
+    candidates.append(want + ":latest")
+
+if any(name in names for name in candidates):
+    sys.exit(0)
+
+installed = ", ".join(names) if names else "(none)"
+sys.exit(
+    "Missing local model %r. Installed: %s. Check ollama list and the exact tag."
+    % (want, installed)
+)
+' "$model"
+}
+
+run_doctor() {
+  local result status
+  printf 'Ollama reachable, %s installed. Testing Claude Code with tools off.\n' "$model"
+  set +e
+  result=$(
+    python3 -c '
+import subprocess, sys
+
+timeout = float(sys.argv[1])
+cmd = sys.argv[2:]
+try:
+    completed = subprocess.run(
+        cmd,
+        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        text=True,
+    )
+except subprocess.TimeoutExpired:
+    sys.stderr.write("Doctor timed out after %s seconds.\n" % sys.argv[1])
+    sys.exit(124)
+sys.stdout.write(completed.stdout)
+sys.exit(completed.returncode)
+' "$doctor_timeout" claude --bare --model "$model" --tools '' -p 'Return exactly LOCAL_OK and nothing else.'
+  )
+  status=$?
+  set -e
+  if [[ "$status" -eq 124 ]]; then
+    die "Doctor timed out. Cold starts can be slow; raise DOCTOR_TIMEOUT and retry."
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    die "Claude Code exited with status $status. Check the model and server log."
+  fi
+  result=$(trim "$result")
+  [[ "$result" == LOCAL_OK ]] || die "Unexpected response. Check the model and server log."
+  printf 'LOCAL_OK\n'
+}
+
+dry_run=0
+args=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        args+=("$1")
+        shift
+      done
+      break
+      ;;
+    -*)
+      # First unknown flag belongs to Claude Code; stop parsing launcher flags.
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+while [[ $# -gt 0 ]]; do
+  args+=("$1")
+  shift
+done
+
+base_url=$(ollama_base_url)
+require_uint DOCTOR_TIMEOUT "$doctor_timeout"
+
+if [[ "$dry_run" -eq 1 ]]; then
+  printf 'model=%s\n' "$model"
+  printf 'base_url=%s\n' "$base_url"
+  printf 'doctor_timeout=%s\n' "$doctor_timeout"
+  if [[ ${#args[@]} -gt 0 && "${args[0]}" == doctor ]]; then
+    [[ ${#args[@]} -eq 1 ]] || die "doctor does not take extra arguments."
+    printf 'command=claude --bare --model %s --tools %s -p %s\n' \
+      "$model" "''" "'Return exactly LOCAL_OK and nothing else.'"
+  else
+    printf 'command=claude --bare --model %s --permission-mode default' "$model"
+    if [[ ${#args[@]} -gt 0 ]]; then
+      printf ' %q' "${args[@]}"
+    fi
+    printf '\n'
+  fi
+  exit 0
+fi
+
+need_cmd curl
+need_cmd python3
+need_cmd claude
+
+export ANTHROPIC_BASE_URL="$base_url"
 unset ANTHROPIC_API_KEY CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
 export ANTHROPIC_AUTH_TOKEN=ollama
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-export ANTHROPIC_MODEL=$model ANTHROPIC_DEFAULT_OPUS_MODEL=$model ANTHROPIC_DEFAULT_SONNET_MODEL=$model ANTHROPIC_DEFAULT_HAIKU_MODEL=$model CLAUDE_CODE_SUBAGENT_MODEL=$model
-for bin in claude curl python3; do
-  command -v "$bin" >/dev/null || { echo "Missing $bin. See README." >&2; exit 1; }
-done
-tags=$(curl -fsS --noproxy '*' --max-time 5 "$ANTHROPIC_BASE_URL/api/tags") || { echo 'Open Ollama and retry.' >&2; exit 1; }
-print -r -- "$tags" | python3 -c 'import json,sys
-if sys.argv[1] not in [m["name"] for m in json.load(sys.stdin)["models"]]:
-    sys.exit("Missing local model. Check ollama list and the exact tag.")' "$model"
-if [[ ${1:-} == doctor ]]; then
-  echo "Ollama reachable, $model installed. Testing Claude Code with tools off."
-  result=$(claude --bare --model "$model" --tools '' -p 'Return exactly LOCAL_OK and nothing else.')
-  [[ "$result" == LOCAL_OK ]] || { echo 'Unexpected response. Check the model and server log.' >&2; exit 1; }
-  echo LOCAL_OK
+export ANTHROPIC_MODEL="$model"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$model"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$model"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$model"
+export CLAUDE_CODE_SUBAGENT_MODEL="$model"
+
+tags=$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time 5 "$base_url/api/tags") \
+  || die "Cannot reach Ollama at $base_url. Start Ollama and retry."
+check_model_installed "$tags"
+
+if [[ ${#args[@]} -gt 0 && "${args[0]}" == doctor ]]; then
+  [[ ${#args[@]} -eq 1 ]] || die "doctor does not take extra arguments."
+  run_doctor
   exit 0
 fi
-exec claude --bare --model "$model" --permission-mode default "$@"
+
+if [[ ${#args[@]} -gt 0 ]]; then
+  exec claude --bare --model "$model" --permission-mode default "${args[@]}"
+fi
+exec claude --bare --model "$model" --permission-mode default
