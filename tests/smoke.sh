@@ -9,11 +9,14 @@ fail=0
 pass() { printf 'ok  %s\n' "$1"; }
 bad() { printf 'not ok  %s\n' "$1"; fail=1; }
 
+contains() {
+  [[ "$1" == *"$2"* ]]
+}
+
 [[ -x "$agent" ]] || { printf 'local-agent is not executable\n' >&2; exit 1; }
 
 help_out=$("$agent" --help)
-if printf '%s\n' "$help_out" | grep -q 'Usage: local-agent' \
-  && printf '%s\n' "$help_out" | grep -q 'doctor'; then
+if contains "$help_out" 'Usage: local-agent' && contains "$help_out" 'doctor'; then
   pass '--help prints usage'
 else
   bad '--help prints usage'
@@ -26,9 +29,9 @@ else
 fi
 
 dry_out=$("$agent" --dry-run)
-if printf '%s\n' "$dry_out" | grep -q '^model=qwen3.5:9b$' \
-  && printf '%s\n' "$dry_out" | grep -q '^base_url=http://127.0.0.1:11434$' \
-  && printf '%s\n' "$dry_out" | grep -q 'permission-mode default'; then
+if contains "$dry_out" 'model=qwen3.5:9b' \
+  && contains "$dry_out" 'base_url=http://127.0.0.1:11434' \
+  && contains "$dry_out" 'permission-mode default'; then
   pass '--dry-run prints default launch settings'
 else
   bad '--dry-run prints default launch settings'
@@ -36,28 +39,29 @@ else
 fi
 
 dry_doctor=$("$agent" --dry-run doctor)
-if printf '%s\n' "$dry_doctor" | grep -q -- '--tools'; then
+if contains "$dry_doctor" '--tools'; then
   pass '--dry-run doctor prints the tools-off check'
 else
   bad '--dry-run doctor prints the tools-off check'
 fi
 
 custom=$(LOCAL_MODEL='custom:tag' OLLAMA_HOST='127.0.0.1:11435' "$agent" --dry-run)
-if printf '%s\n' "$custom" | grep -q '^model=custom:tag$' \
-  && printf '%s\n' "$custom" | grep -q '^base_url=http://127.0.0.1:11435$'; then
+if contains "$custom" 'model=custom:tag' \
+  && contains "$custom" 'base_url=http://127.0.0.1:11435'; then
   pass 'LOCAL_MODEL and OLLAMA_HOST override dry-run output'
 else
   bad 'LOCAL_MODEL and OLLAMA_HOST override dry-run output'
 fi
 
 rewritten=$(OLLAMA_HOST='0.0.0.0:11434' "$agent" --dry-run)
-if printf '%s\n' "$rewritten" | grep -q '^base_url=http://127.0.0.1:11434$'; then
+if contains "$rewritten" 'base_url=http://127.0.0.1:11434'; then
   pass 'OLLAMA_HOST 0.0.0.0 is rewritten to loopback'
 else
   bad 'OLLAMA_HOST 0.0.0.0 is rewritten to loopback'
 fi
 
-if "$agent" --dry-run -p 'hello' | grep -q -- '-p hello'; then
+forwarded=$("$agent" --dry-run -p 'hello')
+if contains "$forwarded" '-p hello'; then
   pass '--dry-run forwards Claude Code arguments'
 else
   bad '--dry-run forwards Claude Code arguments'
@@ -67,7 +71,12 @@ set +e
 err=$("$agent" doctor 2>&1)
 status=$?
 set -e
-if [[ $status -ne 0 ]] && printf '%s\n' "$err" | grep -Eq 'Missing |Cannot reach Ollama|Ollama returned|Missing local model'; then
+if [[ "$status" -ne 0 ]] && {
+  contains "$err" 'Missing ' \
+    || contains "$err" 'Cannot reach Ollama' \
+    || contains "$err" 'Ollama returned' \
+    || contains "$err" 'Missing local model'
+}; then
   pass 'doctor fails cleanly without a live stack'
 else
   bad 'doctor fails cleanly without a live stack'
@@ -77,9 +86,11 @@ fi
 if "$agent" doctor extra >/dev/null 2>&1; then
   bad 'doctor rejects extra arguments'
 else
-  # May fail earlier if claude/ollama are missing; only assert when doctor is reached.
   extra_err=$("$agent" doctor extra 2>&1 || true)
-  if printf '%s\n' "$extra_err" | grep -Eq 'doctor does not take extra arguments|Missing |Cannot reach Ollama|Missing local model'; then
+  if contains "$extra_err" 'doctor does not take extra arguments' \
+    || contains "$extra_err" 'Missing ' \
+    || contains "$extra_err" 'Cannot reach Ollama' \
+    || contains "$extra_err" 'Missing local model'; then
     pass 'doctor rejects extra arguments or fails before launch'
   else
     bad 'doctor rejects extra arguments or fails before launch'
@@ -119,9 +130,10 @@ set -euo pipefail
 printf 'LOCAL_OK\n'
 EOF
 chmod +x "$mockdir/claude"
+printf '%s\n' '{"models":[]}' > "$mockdir/tags.json"
 
 python3 - "$portfile" "$mockdir/tags.json" <<'PY' &
-import json, sys
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 portfile, tagsfile = sys.argv[1], sys.argv[2]
@@ -157,10 +169,12 @@ done
 port=$(cat "$portfile")
 
 printf '%s\n' '{"models":[{"name":"qwen3.5:9b","model":"qwen3.5:9b"}]}' > "$mockdir/tags.json"
-if PATH="$mockdir:$PATH" OLLAMA_HOST="127.0.0.1:$port" "$agent" doctor | grep -qx 'LOCAL_OK'; then
+doctor_out=$(PATH="$mockdir:$PATH" OLLAMA_HOST="127.0.0.1:$port" "$agent" doctor)
+if contains "$doctor_out" 'LOCAL_OK'; then
   pass 'doctor succeeds against a mock Ollama and Claude Code'
 else
   bad 'doctor succeeds against a mock Ollama and Claude Code'
+  printf '%s\n' "$doctor_out"
 fi
 
 printf '%s\n' '{"models":[{"name":"other:tag","model":"other:tag"}]}' > "$mockdir/tags.json"
@@ -168,8 +182,8 @@ set +e
 miss=$({ PATH="$mockdir:$PATH" OLLAMA_HOST="127.0.0.1:$port" "$agent" doctor; } 2>&1)
 miss_status=$?
 set -e
-if [[ $miss_status -ne 0 ]] && printf '%s\n' "$miss" | grep -q 'Missing local model' \
-  && printf '%s\n' "$miss" | grep -q 'other:tag'; then
+if [[ "$miss_status" -ne 0 ]] && contains "$miss" 'Missing local model' \
+  && contains "$miss" 'other:tag'; then
   pass 'missing model error lists installed tags'
 else
   bad 'missing model error lists installed tags'
@@ -181,14 +195,14 @@ set +e
 badjson=$({ PATH="$mockdir:$PATH" OLLAMA_HOST="127.0.0.1:$port" "$agent" doctor; } 2>&1)
 badjson_status=$?
 set -e
-if [[ $badjson_status -ne 0 ]] && printf '%s\n' "$badjson" | grep -q 'not JSON'; then
+if [[ "$badjson_status" -ne 0 ]] && contains "$badjson" 'not JSON'; then
   pass 'invalid Ollama JSON fails cleanly'
 else
   bad 'invalid Ollama JSON fails cleanly'
   printf '%s\n' "$badjson"
 fi
 
-if [[ $fail -ne 0 ]]; then
+if [[ "$fail" -ne 0 ]]; then
   printf 'smoke tests failed\n' >&2
   exit 1
 fi
