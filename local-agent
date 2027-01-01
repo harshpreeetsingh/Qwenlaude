@@ -1,0 +1,23 @@
+#!/bin/zsh
+set -eu
+model=${LOCAL_MODEL:-qwen3.5:9b}
+export ANTHROPIC_BASE_URL=http://127.0.0.1:11434
+unset ANTHROPIC_API_KEY CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+export ANTHROPIC_AUTH_TOKEN=ollama
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export ANTHROPIC_MODEL=$model ANTHROPIC_DEFAULT_OPUS_MODEL=$model ANTHROPIC_DEFAULT_SONNET_MODEL=$model ANTHROPIC_DEFAULT_HAIKU_MODEL=$model CLAUDE_CODE_SUBAGENT_MODEL=$model
+for bin in claude curl python3; do
+  command -v "$bin" >/dev/null || { echo "Missing $bin. See README." >&2; exit 1; }
+done
+tags=$(curl -fsS --noproxy '*' --max-time 5 "$ANTHROPIC_BASE_URL/api/tags") || { echo 'Open Ollama and retry.' >&2; exit 1; }
+print -r -- "$tags" | python3 -c 'import json,sys
+if sys.argv[1] not in [m["name"] for m in json.load(sys.stdin)["models"]]:
+    sys.exit("Missing local model. Check ollama list and the exact tag.")' "$model"
+if [[ ${1:-} == doctor ]]; then
+  echo "Ollama reachable, $model installed. Testing Claude Code with tools off."
+  result=$(claude --bare --model "$model" --tools '' -p 'Return exactly LOCAL_OK and nothing else.')
+  [[ "$result" == LOCAL_OK ]] || { echo 'Unexpected response. Check the model and server log.' >&2; exit 1; }
+  echo LOCAL_OK
+  exit 0
+fi
+exec claude --bare --model "$model" --permission-mode default "$@"
